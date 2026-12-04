@@ -12,6 +12,7 @@ const DEFAULT_SETTINGS = {
   notePath: '日记/随记.md',
   ideaPath: '领域21/灵感收集箱.md',
   memoPath: '日记/备忘录.md',
+  meetingPath: '日记/会议记录.md',
   thinoDir: '日记',
   todoPath: '日记/{Y}/每日待办.md',
   intervalMin: 1,
@@ -226,6 +227,7 @@ module.exports = class OmniInbox extends obsidian.Plugin {
   headFor(kind) {
     if (kind === 'idea') return '# 灵感收集箱\n\n> [!tip] 收件箱（Inbox）\n> 突发奇想与 idea 逐条追加；一级为时间戳 + 标签，正文用 - 起条目、Tab 缩进来分级。\n> 本文件只负责零摩擦捕获，成熟条目请定期拆分为本目录下的独立笔记。\n';
     if (kind === 'memo') return '# 备忘录\n\n> 由主页「快速记录」归档：一级为时间戳 + 标签，正文用 - 起条目、Tab 缩进来分级。\n';
+    if (kind === 'meeting') return '# 会议记录\n\n> 由小程序语音转写生成：一级为会议时间戳，正文为整理后的纪要与待办。\n';
     if (kind === 'todo') return '# 每日待办\n\n> 本年度当日新增的待办，行尾 📅 标注归属日。\n> 超期未完成项在次日首次打开主页时自动转入「周计划」。\n';
     return '';
   }
@@ -234,8 +236,8 @@ module.exports = class OmniInbox extends obsidian.Plugin {
     const text = captureText(item.text);
     const created = Number(item.createdAt);
     const id = mark(item.id);
-    if (item.type === 'note' || item.type === 'idea' || item.type === 'memo') {
-      const tag = item.type === 'note' ? '#随记' : (item.type === 'idea' ? '#灵感收集箱' : '#备忘录');
+    if (item.type === 'note' || item.type === 'idea' || item.type === 'memo' || item.type === 'meeting') {
+      const tag = item.type === 'note' ? '#随记' : (item.type === 'idea' ? '#灵感收集箱' : (item.type === 'meeting' ? '#会议记录' : '#备忘录'));
       const head = '- ' + stampText(created) + ' · ' + tag + ' #微信收集 ' + id;
       const lines = mdOutline(text, 1);
       return lines.length ? head + '\n' + lines.join('\n') : head;
@@ -255,29 +257,60 @@ module.exports = class OmniInbox extends obsidian.Plugin {
 
   validate(obj, name) {
     if (!obj || typeof obj !== 'object') return 'not object';
-    if (['note','idea','thino','memo','todo','nextday'].indexOf(obj.type) < 0) return 'bad type';
+    if (['note','idea','thino','memo','meeting','todo','nextday','done'].indexOf(obj.type) < 0) return 'bad type';
     if (typeof obj.id !== 'string' || !ID_RE.test(obj.id)) return 'bad id';
     if (this.settings.bound && this.settings.bindCode && obj.bindCode !== this.settings.bindCode) return 'bind code mismatch';
     if (!Number.isFinite(Number(obj.createdAt))) return 'bad createdAt';
     const cm = Number(obj.createdAt);
-    if (cm < 946684800000 || cm > Date.now() + 86400000) return 'bad createdAt';
-    if (typeof obj.text !== 'string' || !obj.text.trim()) return 'empty text';
-    if (obj.text.length > 20000) return 'text too long';
-    if (obj.type === 'nextday') {
-      const due = this.dueDate(obj);
-      if (!Number.isFinite(due)) return 'bad dueDate';
-      if (due < cm - 86400000) return 'dueDate too old';
+    const maxFuture = obj.type === 'nextday' ? Date.parse('2101-01-01T00:00:00') : Date.now() + 366 * 86400000;
+    if (cm < 946684800000 || cm > maxFuture) return 'bad createdAt';
+    if (obj.type === 'done') {
+      if (typeof obj.target !== 'string' || !ID_RE.test(obj.target)) return 'bad target';
+      if (typeof obj.done !== 'boolean') return 'bad done';
+    } else {
+      if (typeof obj.text !== 'string' || !obj.text.trim()) return 'empty text';
+      if (obj.text.length > 20000) return 'text too long';
+      if (obj.type === 'nextday') {
+        const due = this.dueDate(obj);
+        if (!Number.isFinite(due)) return 'bad dueDate';
+        if (due < cm - 86400000) return 'dueDate too old';
+      }
     }
     if (name !== obj.type + '__' + obj.id + '.json') return 'name mismatch';
     return '';
   }
 
+  async applyDone(target, done) {
+    const core = markCore(target);
+    const files = this.app.vault.getMarkdownFiles();
+    let hit = false;
+    for (const f of files) {
+      let content;
+      try { content = await this.app.vault.read(f); } catch (e) { continue; }
+      if (content.indexOf(core) < 0) continue;
+      const lines = content.split('\n');
+      let changed = false;
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].indexOf(core) < 0) continue;
+        const next = done
+          ? lines[i].replace(/^(\s*(?:[-*+])\s+)\[ \]/, '$1[x]')
+          : lines[i].replace(/^(\s*(?:[-*+])\s+)\[[xX]\]/, '$1[ ]');
+        if (next !== lines[i]) { lines[i] = next; changed = true; }
+      }
+      if (changed) {
+        await this.app.vault.modify(f, lines.join('\n'));
+        hit = true;
+      }
+    }
+    return hit;
+  }
+
   async alreadyWritten(item) {
-    const p = this.legacyTarget(item);
-    if (!p) return false;
-    const f = this.app.vault.getAbstractFileByPath(p);
-    if (!f) return false;
-    try { return (await this.app.vault.read(f)).indexOf(markCore(item.id)) >= 0; } catch (e) { return false; }
+    const core = markCore(item.id);
+    for (const f of this.app.vault.getMarkdownFiles()) {
+      try { if ((await this.app.vault.read(f)).indexOf(core) >= 0) return true; } catch (e) { }
+    }
+    return false;
   }
 
   legacyTarget(item) {
@@ -286,6 +319,7 @@ module.exports = class OmniInbox extends obsidian.Plugin {
     if (item.type === 'note') return this.resolvePath(this.settings.notePath, item);
     if (item.type === 'idea') return this.resolvePath(this.settings.ideaPath, item);
     if (item.type === 'memo') return this.resolvePath(this.settings.memoPath, item);
+    if (item.type === 'meeting') return this.resolvePath(this.settings.meetingPath || '日记/会议记录.md', item);
     if (item.type === 'thino') return this.resolvePath(this.settings.thinoDir + '/{Y}/{Y}-{M}-{D}.md', item);
     if (item.type === 'todo') return this.resolvePath(this.settings.todoPath, item);
     return '';
@@ -318,6 +352,15 @@ module.exports = class OmniInbox extends obsidian.Plugin {
         } catch (e) { bad++; continue; }
         const err = this.validate(obj, name);
         if (err) { bad++; continue; }
+        if (Number(obj.holdUntil) > Date.now()) continue;
+        if (obj.type === 'done') {
+          const hit = await this.applyDone(String(obj.target), !!obj.done);
+          ok++;
+          if (hit) {
+            try { await obsidian.requestUrl({ url: abs, method: 'DELETE', headers: { Authorization: this.auth() }, throw: false }); } catch (e) { }
+          }
+          continue;
+        }
         if (obj.type === 'nextday') {
           const pending = Array.isArray(this.settings.pendingNext) ? this.settings.pendingNext : [];
           if (!pending.some(x => x && x.id === obj.id)) {
@@ -407,7 +450,7 @@ class SettingTab extends obsidian.PluginSettingTab {
     containerEl.createEl('h3', { text: '同步位置（相对笔记库根目录，与主页一致）' });
     const paths = [
       ['随记路径', 'notePath'], ['灵感路径', 'ideaPath'], ['备忘录路径', 'memoPath'],
-      ['日记目录', 'thinoDir'], ['每日待办路径', 'todoPath']
+      ['会议记录路径', 'meetingPath'], ['日记目录', 'thinoDir'], ['每日待办路径', 'todoPath']
     ];
     for (const [label, key] of paths) {
       new obsidian.Setting(containerEl).setName(label)
